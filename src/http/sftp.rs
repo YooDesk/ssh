@@ -563,12 +563,12 @@ mod tests {
 
     // 显式启动隔离的 OpenSSH SFTP 子进程，不依赖部署服务或 SSH 凭据。
     #[tokio::test]
-    #[ignore = "requires YOODESK_TEST_SFTP_SERVER pointing to OpenSSH sftp-server"]
+    #[ignore = "requires SSH_TEST_SFTP_SERVER pointing to OpenSSH sftp-server"]
     async fn real_sftp_transfer_permissions_follow_direction() {
-        let executable = std::env::var("YOODESK_TEST_SFTP_SERVER").unwrap();
+        let executable = std::env::var("SSH_TEST_SFTP_SERVER").unwrap();
         for scope in ["files.write", "files.read"] {
             let root =
-                std::env::temp_dir().join(format!("yoodesk-sftp-review-{}", uuid::Uuid::new_v4()));
+                std::env::temp_dir().join(format!("ssh-sftp-review-{}", uuid::Uuid::new_v4()));
             std::fs::create_dir(&root).unwrap();
             std::fs::write(root.join("source"), b"abc").unwrap();
             let mut child = tokio::process::Command::new(&executable)

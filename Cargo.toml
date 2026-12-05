@@ -1,13 +1,13 @@
 [package]
-name = "yoodesk-ssh"
+name = "ssh-plugin"
 version = "0.1.0"
 edition = "2021"
 license = "MIT OR Apache-2.0"
-description = "YooDesk ssh: independent native plugin architecture"
+description = "SSH native plugin"
 
 [lib]
 crate-type = ["cdylib", "rlib"]
-name = "yoodesk_ssh"
+name = "ssh_plugin"
 path = "src/lib.rs"
 
 [dependencies]

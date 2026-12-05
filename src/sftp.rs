@@ -918,11 +918,11 @@ mod directory_tests {
         server.abort();
     }
     #[tokio::test]
-    #[ignore = "requires YOODESK_TEST_SFTP_SERVER pointing to OpenSSH sftp-server"]
+    #[ignore = "requires SSH_TEST_SFTP_SERVER pointing to OpenSSH sftp-server"]
     async fn openssh_recursive_delete_removes_only_selected_tree() {
-        let exe = std::env::var_os("YOODESK_TEST_SFTP_SERVER").expect("OpenSSH sftp-server path");
+        let exe = std::env::var_os("SSH_TEST_SFTP_SERVER").expect("OpenSSH sftp-server path");
         let root =
-            std::env::temp_dir().join(format!("yoodesk-sftp-delete-{}", uuid::Uuid::new_v4()));
+            std::env::temp_dir().join(format!("ssh-sftp-delete-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(root.join("selected/child")).unwrap();
         std::fs::write(root.join("selected/child/data"), b"delete").unwrap();
         std::fs::write(root.join("keep"), b"keep").unwrap();
@@ -971,11 +971,11 @@ mod directory_tests {
         assert_eq!(kept, b"keep");
     }
     #[tokio::test]
-    #[ignore = "requires YOODESK_TEST_SFTP_SERVER pointing to OpenSSH sftp-server"]
+    #[ignore = "requires SSH_TEST_SFTP_SERVER pointing to OpenSSH sftp-server"]
     async fn openssh_upload_completion_checks_retries_and_remote_contents() {
-        let exe = std::env::var_os("YOODESK_TEST_SFTP_SERVER").expect("OpenSSH sftp-server path");
+        let exe = std::env::var_os("SSH_TEST_SFTP_SERVER").expect("OpenSSH sftp-server path");
         let root =
-            std::env::temp_dir().join(format!("yoodesk-sftp-upload-{}", uuid::Uuid::new_v4()));
+            std::env::temp_dir().join(format!("ssh-sftp-upload-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir(&root).unwrap();
         let mut child = tokio::process::Command::new(exe)
             .current_dir(&root)
