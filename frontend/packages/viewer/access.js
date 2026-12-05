@@ -14,6 +14,9 @@ const transportReady = connectorAccess
   ? import(/* @vite-ignore */ `/${product}/transport/viewer.js`).then(module => module.attachViewer(product))
   : Promise.resolve();
 transportReady.catch(() => {});
+export function viewerTransport() {
+  return transportReady.then(() => connectorAccess ? window.__yoodeskTransportReady : null);
+}
 const accessBase = connectorAccess
   ? `/${product}/webclient/${capability}/connector-access/v2/`
   : `/${product}/webclient/access/v2/`;
