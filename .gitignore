@@ -1,4 +1,7 @@
-/target/
+target/
+.venv/
+*.pyc
+/gateway/internal/viewerui/transport.js
 /desk-engine/target/
 /artifacts/
 /deps/
