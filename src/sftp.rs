@@ -18,6 +18,17 @@ pub struct Transfers(
     pub tokio::sync::Mutex<HashMap<String, TransferSlot>>,
     pub(crate) std::sync::Arc<tokio::sync::Mutex<()>>,
 );
+impl Transfers {
+    pub(crate) async fn register(&self, transfer: Transfer) -> TransferSlot {
+        let id = transfer.id.clone();
+        let slot = std::sync::Arc::new(tokio::sync::Mutex::new(transfer));
+        self.0.lock().await.insert(id, slot.clone());
+        slot
+    }
+}
+
+pub(crate) const BLOCK_SIZE: usize = 1 << 20;
+
 /// 一个有状态的上传或下载。
 pub struct Transfer {
     /// 传输编号。
@@ -45,6 +56,23 @@ pub struct Transfer {
     pub last: Option<(u64, Vec<u8>)>,
 }
 impl Transfer {
+    pub(crate) fn new(id: String, direction: &str, path: String, total: u64) -> Self {
+        Self {
+            id,
+            direction: direction.into(),
+            path,
+            temporary: None,
+            file: None,
+            offset: 0,
+            total,
+            state: "active".into(),
+            version: String::new(),
+            hash: Sha256::new(),
+            last: None,
+            read_position_valid: false,
+        }
+    }
+
     /// 不公开远端文件句柄和临时名。
     pub fn info(&self) -> Value {
         json!({"transfer_id":self.id,"offset":self.offset.to_string(),"total":self.total.to_string(),"state":if self.state=="active"{"running"}else if self.state=="publication_unknown"{"failed"}else{&self.state},"source_version":if self.version.is_empty(){None}else{Some(&self.version)},"result_path":if self.state=="completed"{Some(&self.path)}else{None},"verified_sha256":if self.state=="completed"&&self.direction=="upload"{Some(format!("{:x}",self.hash.clone().finalize()))}else{None}})
@@ -57,8 +85,12 @@ pub(crate) fn error(_: impl std::fmt::Display) -> ApiError {
         "SFTP operation failed; check permissions, path and remote connection",
     )
 }
+pub(crate) fn unsupported(message: &'static str) -> ApiError {
+    ApiError::new(400, "unsupported_feature", message)
+}
+
 fn invalid() -> ApiError {
-    ApiError::new(400, "invalid_request", "invalid remote path")
+    ApiError::invalid_request("invalid remote path")
 }
 const UPLOAD_STAGING_PREFIX: &str = ".remote-upload-";
 
@@ -87,6 +119,11 @@ pub fn relative(path: &str) -> Result<String, ApiError> {
 fn within(root: &str, path: &str) -> bool {
     root == "/" || path == root || path.starts_with(&format!("{root}/"))
 }
+fn split_remote_path(path: &str) -> Option<(&str, &str)> {
+    let (parent, name) = path.rsplit_once('/')?;
+    Some((if parent.is_empty() { "/" } else { parent }, name))
+}
+
 /// canonicalize 对既有对象或新对象父目录执行，防止符号链接越过配置根。
 pub async fn path(
     sftp: &SftpSession,
@@ -103,27 +140,17 @@ pub async fn path(
     } else {
         format!("{}/{relative}", root.trim_end_matches('/'))
     };
-    let check = if new {
-        full.rsplit_once('/')
-            .map(|(p, _)| if p.is_empty() { "/" } else { p })
-            .unwrap_or("/")
+    let (check, name) = if new {
+        split_remote_path(&full).unwrap_or(("/", &full))
     } else {
-        &full
+        (full.as_str(), "")
     };
     let real = sftp.canonicalize(check).await.map_err(error)?;
     if !within(root, &real) || contains_upload_staging(&real) {
-        return Err(ApiError::new(
-            403,
-            "forbidden",
-            "path escapes configured root",
-        ));
+        return Err(ApiError::forbidden("path escapes configured root"));
     }
     Ok(if new {
-        format!(
-            "{}/{}",
-            real.trim_end_matches('/'),
-            full.rsplit('/').next().unwrap()
-        )
+        format!("{}/{name}", real.trim_end_matches('/'))
     } else {
         real
     })
@@ -139,12 +166,12 @@ static DIRECTORY_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_n
 // Serialize tree moves against staging creation across WebService SSH sessions.
 static TREE_MUTATION: tokio::sync::RwLock<()> = tokio::sync::RwLock::const_new(());
 
+fn directory_slot() -> Result<tokio::sync::SemaphorePermit<'static>, ApiError> {
+    DIRECTORY_SLOTS.try_acquire().map_err(|_| ApiError::capacity_exceeded("too many remote directory scans"))
+}
+
 fn tree_busy() -> ApiError {
-    ApiError::new(
-        409,
-        "state_conflict",
-        "another remote tree operation is in progress",
-    )
+    ApiError::state_conflict("another remote tree operation is in progress")
 }
 
 fn listing_limit() -> ApiError {
@@ -198,25 +225,38 @@ async fn bounded_directory(
 async fn open_directory_channel(
     session: &crate::business::remote::RemoteSession,
 ) -> Result<RawSftpSession, ApiError> {
-    let mut channel = {
-        let handles = session.ssh.lock().await;
-        handles
-            .last()
-            .ok_or_else(|| error("SSH connection closed"))?
-            .channel_open_session()
-            .await
-            .map_err(error)?
-    };
-    channel
-        .request_subsystem(true, "sftp")
-        .await
-        .map_err(error)?;
-    crate::ssh::wait_channel_request(&mut channel)
-        .await
-        .map_err(error)?;
+    let channel = crate::ssh::open_channel(session).await.map_err(error)?;
+    let channel = crate::ssh::request_sftp(channel).await.map_err(error)?;
     let raw = RawSftpSession::new(channel.into_stream());
     raw.init().await.map_err(error)?;
     Ok(raw)
+}
+
+pub(crate) fn session_closed() -> ApiError {
+    ApiError::state_conflict("SSH session closed")
+}
+
+impl crate::business::remote::RemoteSession {
+    pub(crate) async fn while_open<Output>(
+        &self,
+        work: impl std::future::Future<Output = Output>,
+    ) -> Result<Output, ApiError> {
+        tokio::select! {
+            biased;
+            _ = self.cancelled() => Err(session_closed()),
+            result = work => Ok(result),
+        }
+    }
+}
+
+async fn bounded_operation<Output>(
+    seconds: u64,
+    timeout: &'static str,
+    work: impl std::future::Future<Output = Result<Output, ApiError>>,
+) -> Result<Output, ApiError> {
+    tokio::time::timeout(std::time::Duration::from_secs(seconds), work)
+        .await
+        .map_err(|_| ApiError::new(504, "upstream_error", timeout))?
 }
 
 /// List one page after a bounded remote directory scan.
@@ -230,20 +270,13 @@ pub async fn list(
     if cursor > MAX_LIST_ENTRIES {
         return Err(invalid());
     }
-    let _slot = DIRECTORY_SLOTS
-        .try_acquire()
-        .map_err(|_| ApiError::new(429, "capacity_exceeded", "too many remote directory scans"))?;
+    let _slot = directory_slot()?;
     let work = async {
         let full = path(sftp, root, p, false).await?;
         let raw = open_directory_channel(session).await?;
         bounded_directory(&raw, full).await
     };
-    let mut entries = tokio::select! {
-        biased;
-        _ = session.cancelled() => return Err(ApiError::new(409, "state_conflict", "SSH session closed")),
-        result = tokio::time::timeout(std::time::Duration::from_secs(15), work) =>
-            result.map_err(|_| ApiError::new(504, "upstream_error", "remote directory scan timed out"))??,
-    };
+    let mut entries = session.while_open(bounded_operation(15, "remote directory scan timed out", work)).await??;
     entries.retain(|(name, _)| !is_upload_staging(name));
     entries.sort_by(|(left_name, left), (right_name, right)| {
         (!left.file_type().is_dir(), left_name).cmp(&(!right.file_type().is_dir(), right_name))
@@ -272,6 +305,13 @@ pub async fn mkdir(sftp: &SftpSession, root: &str, p: &str) -> Result<(), ApiErr
     let full = path(sftp, root, p, true).await?;
     sftp.create_dir(full).await.map_err(error)
 }
+async fn require_new_destination(sftp: &SftpSession, path: &str) -> Result<(), ApiError> {
+    if sftp.try_exists(path).await.map_err(error)? {
+        return Err(ApiError::state_conflict("destination already exists"));
+    }
+    Ok(())
+}
+
 /// 标准 SFTP rename 不覆盖既有文件，显式避免数据丢失。
 pub async fn rename(
     session: &crate::business::remote::RemoteSession,
@@ -287,25 +327,14 @@ pub async fn rename(
     let work = async {
         let from = path(sftp, root, from, true).await?;
         let to = path(sftp, root, to, true).await?;
-        if sftp.try_exists(&to).await.map_err(error)? {
-            return Err(ApiError::new(
-                409,
-                "state_conflict",
-                "destination already exists",
-            ));
-        }
+        require_new_destination(sftp, &to).await?;
         if sftp.symlink_metadata(&from).await.map_err(error)?.is_dir() {
             let raw = open_directory_channel(session).await?;
             return rename_tree(&raw, from, to).await;
         }
         sftp.rename(from, to).await.map_err(error)
     };
-    tokio::select! {
-        biased;
-        _ = session.cancelled() => Err(ApiError::new(409, "state_conflict", "SSH session closed")),
-        result = tokio::time::timeout(std::time::Duration::from_secs(30), work) =>
-            result.map_err(|_| ApiError::new(504, "upstream_error", "remote rename timed out; inspect the destination"))?,
-    }
+    session.while_open(bounded_operation(30, "remote rename timed out; inspect the destination", work)).await?
 }
 async fn rename_tree(raw: &RawSftpSession, from: String, to: String) -> Result<(), ApiError> {
     delete_plan(raw, from.clone()).await?;
@@ -319,12 +348,7 @@ async fn delete_plan(raw: &RawSftpSession, root: String) -> Result<Vec<(String, 
     let mut pending = vec![(root, 0)];
     let mut plan = Vec::new();
     while let Some((path, depth)) = pending.pop() {
-        let directory = raw
-            .lstat(path.as_str())
-            .await
-            .map_err(error)?
-            .attrs
-            .is_dir();
+        let directory = raw.lstat(path.as_str()).await.map_err(error)?.attrs.is_dir();
         if directory {
             let entries = bounded_directory(raw, path.clone()).await?;
             if plan.len() + pending.len() + entries.len() >= MAX_DELETE_ENTRIES
@@ -334,11 +358,7 @@ async fn delete_plan(raw: &RawSftpSession, root: String) -> Result<Vec<(String, 
             }
             for (name, _) in entries {
                 if is_upload_staging(&name) {
-                    return Err(ApiError::new(
-                        409,
-                        "state_conflict",
-                        "directory contains an upload staging file",
-                    ));
+                    return Err(ApiError::state_conflict("directory contains an upload staging file"));
                 }
                 let child = format!("{path}/{name}");
                 if child.len() > 4096 {
@@ -356,18 +376,10 @@ async fn remove_tree(raw: &RawSftpSession, full: String) -> Result<(), ApiError>
     // Finish enumeration before mutating the remote tree.
     let plan = delete_plan(raw, full).await?;
     for (path, directory) in plan.into_iter().rev() {
-        let parent = path
-            .rsplit_once('/')
-            .map(|(parent, _)| parent)
-            .ok_or_else(invalid)?;
-        let parent = if parent.is_empty() { "/" } else { parent };
+        let (parent, _) = split_remote_path(&path).ok_or_else(invalid)?;
         let canonical = raw.realpath(parent).await.map_err(error)?;
         if canonical.files.first().map(|entry| entry.filename.as_str()) != Some(parent) {
-            return Err(ApiError::new(
-                409,
-                "state_conflict",
-                "remote directory changed during deletion",
-            ));
+            return Err(ApiError::state_conflict("remote directory changed during deletion"));
         }
         if directory {
             raw.rmdir(path).await.map_err(error)?;
@@ -400,18 +412,11 @@ pub async fn remove(
             };
         }
         let _tree = TREE_MUTATION.try_write().map_err(|_| tree_busy())?;
-        let _slot = DIRECTORY_SLOTS.try_acquire().map_err(|_| {
-            ApiError::new(429, "capacity_exceeded", "too many remote directory scans")
-        })?;
+        let _slot = directory_slot()?;
         let raw = open_directory_channel(session).await?;
         remove_tree(&raw, full).await
     };
-    tokio::select! {
-        biased;
-        _ = session.cancelled() => Err(ApiError::new(409, "state_conflict", "SSH session closed")),
-        result = tokio::time::timeout(std::time::Duration::from_secs(30), work) =>
-            result.map_err(|_| ApiError::new(504, "upstream_error", "remote deletion timed out"))?,
-    }
+    session.while_open(bounded_operation(30, "remote deletion timed out", work)).await?
 }
 /// 创建传输：上传写独占临时文件，完成前不触碰目标文件。
 #[cfg(test)]
@@ -421,6 +426,15 @@ pub(crate) async fn create(
     value: &Value,
 ) -> Result<Transfer, ApiError> {
     create_tracked(sftp, root, value, &mut None).await
+}
+
+fn transfer_size(value: &Value) -> Result<u64, ApiError> {
+    value["size"].as_str().and_then(|size| size.parse().ok()).ok_or_else(invalid)
+}
+
+fn explicit_refusal(err: &SftpError) -> bool {
+    matches!(err, SftpError::Status(status)
+        if !matches!(status.status_code, StatusCode::NoConnection | StatusCode::ConnectionLost))
 }
 
 pub(crate) async fn create_tracked(
@@ -439,26 +453,12 @@ pub(crate) async fn create_tracked(
         .ok_or_else(invalid)?;
     let full = path(sftp, root, p, direction == "upload").await?;
     let id = uuid::Uuid::new_v4().to_string();
-    let mut version_text = String::new();
-    let (file, total, temporary) = if direction == "upload" {
+    if direction == "upload" {
         if value["conflict"] != "fail" {
-            return Err(ApiError::new(
-                400,
-                "unsupported_feature",
-                "this server requires non-overwriting upload",
-            ));
+            return Err(unsupported("this server requires non-overwriting upload"));
         }
-        if sftp.try_exists(&full).await.map_err(error)? {
-            return Err(ApiError::new(
-                409,
-                "state_conflict",
-                "destination already exists",
-            ));
-        }
-        let total = value["size"]
-            .as_str()
-            .and_then(|v| v.parse::<u64>().ok())
-            .ok_or_else(invalid)?;
+        require_new_destination(sftp, &full).await?;
+        let total = transfer_size(value)?;
         let _tree = TREE_MUTATION.try_read().map_err(|_| tree_busy())?;
         let temp = format!(
             "{}/{UPLOAD_STAGING_PREFIX}{id}",
@@ -474,68 +474,42 @@ pub(crate) async fn create_tracked(
                 },
             )
             .await;
-        let file = match opened {
-            Ok(file) => file,
+        let mut transfer = Transfer::new(id, direction, full, total);
+        transfer.temporary = Some(temp);
+        match opened {
+            Ok(file) => transfer.file = Some(file),
             Err(err) => {
                 // An explicit refusal means this exclusive OPEN did not create the file.
-                if !matches!(&err, SftpError::Status(status)
-                    if !matches!(status.status_code, StatusCode::NoConnection | StatusCode::ConnectionLost))
-                {
-                    *uncertain = Some(Transfer {
-                        id,
-                        direction: direction.into(),
-                        path: full,
-                        temporary: Some(temp),
-                        file: None,
-                        offset: 0,
-                        total,
-                        state: "failed".into(),
-                        version: String::new(),
-                        hash: Sha256::new(),
-                        last: None,
-                        read_position_valid: false,
-                    });
+                if !explicit_refusal(&err) {
+                    transfer.state = "failed".into();
+                    *uncertain = Some(transfer);
                 }
                 return Err(error(err));
             }
         };
-        (file, total, Some(temp))
+        Ok(transfer)
     } else {
         let metadata = sftp.metadata(&full).await.map_err(error)?;
         if !metadata.file_type().is_file() {
             return Err(invalid());
         }
-        version_text = version(&metadata);
+        let version_text = version(&metadata);
         if value
             .get("source_version")
             .is_some_and(|v| v != &version_text)
         {
-            return Err(ApiError::new(409, "state_conflict", "source changed"));
+            return Err(ApiError::state_conflict("source changed"));
         }
-        (
-            sftp.open(&full).await.map_err(error)?,
-            metadata.size.unwrap_or(0),
-            None,
-        )
-    };
-    Ok(Transfer {
-        id,
-        direction: direction.into(),
-        path: full,
-        temporary,
-        file: Some(file),
-        offset: 0,
-        total,
-        state: "active".into(),
-        version: version_text,
-        hash: Sha256::new(),
-        last: None,
-        read_position_valid: false,
-    })
+        let file = sftp.open(&full).await.map_err(error)?;
+        let mut transfer = Transfer::new(id, direction, full, metadata.size.unwrap_or(0));
+        transfer.version = version_text;
+        transfer.file = Some(file);
+        Ok(transfer)
+    }
 }
 /// 上传块按确认偏移顺序执行，同一 offset 相同内容可重试。
 pub async fn upload(t: &mut Transfer, offset: u64, bytes: &[u8]) -> Result<(), ApiError> {
-    if t.direction != "upload" || t.state != "active" || bytes.len() > 1 << 20 {
+    if t.direction != "upload" || t.state != "active" || bytes.len() > BLOCK_SIZE {
         return Err(invalid());
     }
     if let Some((old, content)) = &t.last {
@@ -544,26 +518,14 @@ pub async fn upload(t: &mut Transfer, offset: u64, bytes: &[u8]) -> Result<(), A
         }
     }
     if offset != t.offset || offset + bytes.len() as u64 > t.total {
-        return Err(ApiError::new(
-            409,
-            "state_conflict",
-            "upload offset mismatch",
-        ));
+        return Err(ApiError::state_conflict("upload offset mismatch"));
     }
     let file = t.file.as_mut().ok_or_else(invalid)?;
     // If the HTTP stream is cancelled during a remote write, its progress is
     // unknown. A later request must not replay that write as a fresh block.
     t.state = "failed".into();
-    let written = async {
-        file.write_all(bytes).await?;
-        file.flush().await
-    }
-    .await;
-    if let Err(err) = written {
-        // A partial remote write has unknown progress; it cannot be safely retried.
-        t.state = "failed".into();
-        return Err(error(err));
-    }
+    file.write_all(bytes).await.map_err(error)?;
+    file.flush().await.map_err(error)?;
     t.state = "active".into();
     t.hash.update(bytes);
     t.offset += bytes.len() as u64;
@@ -577,7 +539,7 @@ pub async fn download(
     offset: u64,
     length: usize,
 ) -> Result<Vec<u8>, ApiError> {
-    if t.direction != "download" || t.state != "active" || length > 1 << 20 || offset > t.total {
+    if t.direction != "download" || t.state != "active" || length > BLOCK_SIZE || offset > t.total {
         return Err(invalid());
     }
     let continuous = t.read_position_valid && offset == t.offset;
@@ -595,28 +557,19 @@ pub async fn download(
         async { file.read_exact(&mut bytes).await.map_err(error) },
     )?;
     if version(&metadata) != t.version {
-        return Err(ApiError::new(
-            409,
-            "state_conflict",
-            "source changed during transfer",
-        ));
+        return Err(ApiError::state_conflict("source changed during transfer"));
     }
     t.read_position_valid = true;
     t.offset = offset + bytes.len() as u64;
     Ok(bytes)
 }
 async fn verify_staging_parent(sftp: &SftpSession, temp: &str) -> Result<(), ApiError> {
-    let (parent, name) = temp.rsplit_once('/').ok_or_else(invalid)?;
+    let (parent, name) = split_remote_path(temp).ok_or_else(invalid)?;
     if !is_upload_staging(name) {
         return Err(invalid());
     }
-    let parent = if parent.is_empty() { "/" } else { parent };
     if sftp.canonicalize(parent).await.map_err(error)? != parent {
-        return Err(ApiError::new(
-            409,
-            "state_conflict",
-            "remote upload directory changed",
-        ));
+        return Err(ApiError::state_conflict("remote upload directory changed"));
     }
     Ok(())
 }
@@ -637,14 +590,9 @@ async fn publish_upload(
     transfer.state = "publication_unknown".into();
     match rename.await {
         Ok(()) => Ok(()),
-        Err(SftpError::Status(status))
-            if !matches!(
-                status.status_code,
-                StatusCode::NoConnection | StatusCode::ConnectionLost
-            ) =>
-        {
+        Err(err) if explicit_refusal(&err) => {
             transfer.state = "active".into();
-            Err(error(status.status_code))
+            Err(error(err))
         }
         Err(_) => Err(publication_unknown()),
     }
@@ -663,22 +611,11 @@ async fn remote_upload_digest(
         loop {
             let limit = remaining.min(buffer.len() as u64 - 1) as usize + 1;
             let count = file.read(&mut buffer[..limit]).await.map_err(error)?;
-            if count == 0 {
-                if remaining == 0 {
-                    break;
-                }
-                return Err(ApiError::new(
-                    409,
-                    "state_conflict",
-                    "remote upload changed before publication",
-                ));
+            if count == 0 && remaining == 0 {
+                break;
             }
-            if count as u64 > remaining {
-                return Err(ApiError::new(
-                    409,
-                    "state_conflict",
-                    "remote upload changed before publication",
-                ));
+            if count == 0 || count as u64 > remaining {
+                return Err(ApiError::state_conflict("remote upload changed before publication"));
             }
             remaining -= count as u64;
             hash.update(&buffer[..count]);
@@ -686,15 +623,7 @@ async fn remote_upload_digest(
         file.shutdown().await.map_err(error)?;
         Ok(hash.finalize())
     };
-    tokio::time::timeout(std::time::Duration::from_secs(180), work)
-        .await
-        .map_err(|_| {
-            ApiError::new(
-                504,
-                "upstream_error",
-                "remote upload verification timed out",
-            )
-        })?
+    bounded_operation(180, "remote upload verification timed out", work).await
 }
 
 /// 完成上传时验证真实 SHA256；标准 rename 拒绝覆盖。
@@ -702,28 +631,17 @@ pub async fn complete(sftp: &SftpSession, t: &mut Transfer, value: &Value) -> Re
     if t.state == "publication_unknown" {
         return Err(publication_unknown());
     }
-    let size = value["size"]
-        .as_str()
-        .and_then(|v| v.parse::<u64>().ok())
-        .ok_or_else(invalid)?;
+    let size = transfer_size(value)?;
     if !matches!(t.state.as_str(), "active" | "completed") || size != t.total || t.offset != t.total
     {
-        return Err(ApiError::new(
-            409,
-            "state_conflict",
-            "transfer is incomplete",
-        ));
+        return Err(ApiError::state_conflict("transfer is incomplete"));
     }
     if let Some(hash) = value.get("sha256") {
         if t.direction != "upload" {
-            return Err(ApiError::new(
-                400,
-                "unsupported_feature",
-                "download checksum is not available",
-            ));
+            return Err(unsupported("download checksum is not available"));
         }
         if hash != &format!("{:x}", t.hash.clone().finalize()) {
-            return Err(ApiError::new(409, "state_conflict", "SHA256 mismatch"));
+            return Err(ApiError::state_conflict("SHA256 mismatch"));
         }
     }
     if t.state == "completed" {
@@ -740,20 +658,12 @@ pub async fn complete(sftp: &SftpSession, t: &mut Transfer, value: &Value) -> Re
         let metadata = sftp.symlink_metadata(temp).await.map_err(error)?;
         if !metadata.is_regular() || metadata.size != Some(t.total) {
             t.state = "failed".into();
-            return Err(ApiError::new(
-                409,
-                "state_conflict",
-                "remote upload changed before publication",
-            ));
+            return Err(ApiError::state_conflict("remote upload changed before publication"));
         }
         let digest = remote_upload_digest(sftp, temp, t.total).await?;
         if digest != t.hash.clone().finalize() {
             t.state = "failed".into();
-            return Err(ApiError::new(
-                409,
-                "state_conflict",
-                "remote upload checksum mismatch",
-            ));
+            return Err(ApiError::state_conflict("remote upload checksum mismatch"));
         }
         verify_staging_parent(sftp, temp).await?;
         let (temporary, destination) = (temp.clone(), t.path.clone());
@@ -1032,20 +942,8 @@ mod directory_tests {
     }
     #[tokio::test]
     async fn interrupted_rename_does_not_become_a_retryable_upload() {
-        let mut transfer = Transfer {
-            id: "test".into(),
-            direction: "upload".into(),
-            path: "/destination".into(),
-            temporary: Some("/temporary".into()),
-            file: None,
-            offset: 0,
-            total: 0,
-            state: "active".into(),
-            version: String::new(),
-            hash: Sha256::new(),
-            last: None,
-            read_position_valid: false,
-        };
+        let mut transfer = Transfer::new("test".into(), "upload", "/destination".into(), 0);
+        transfer.temporary = Some("/temporary".into());
         {
             let publication = publish_upload(&mut transfer, std::future::pending());
             tokio::pin!(publication);

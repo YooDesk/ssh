@@ -1,9 +1,9 @@
 //! SSH 内嵌文件 API，所有请求再次检查父会话归属、CSRF 与文件方向权限。
 use super::{
-    remote::{authorize, find, reply},
+    remote::{authorize, created, find, reply},
     AppState,
 };
-use crate::{business::remote::RemoteSession, json::ApiError, sftp};
+use crate::{business::remote::RemoteSession, json::ApiError, sftp::{self, session_closed, BLOCK_SIZE}};
 use axum::{
     body::{Body, Bytes},
     extract::{Path, Query, State, Request},
@@ -18,15 +18,8 @@ use futures_util::{StreamExt, stream};
 #[path = "sftp_stream_tests.rs"]
 mod streaming_tests;
 
-async fn context(
-    state: &AppState,
-    headers: &HeaderMap,
-    id: &str,
-    write: bool,
-) -> Result<(Arc<RemoteSession>, Arc<russh_sftp::client::SftpSession>), ApiError> {
-    let owner = authorize(state, headers, write)?;
-    owner.require_scope(if write { "files.write" } else { "files.read" })?;
-    session_context(state, headers, id, write).await
+fn file_scope(upload: bool) -> &'static str {
+    if upload { "files.write" } else { "files.read" }
 }
 
 // 传输资源先校验归属，再依据服务端保存的方向检查权限；不能把 HTTP
@@ -36,25 +29,13 @@ async fn session_context(
     headers: &HeaderMap,
     id: &str,
     write: bool,
+    scope: Option<&str>,
 ) -> Result<(Arc<RemoteSession>, Arc<russh_sftp::client::SftpSession>), ApiError> {
-    let s = find(state, headers, "ssh", id, write)?;
-    if *s.cancel.borrow() {
-        return Err(session_closed());
-    }
-    let ftp = s.sftp.lock().await.clone().ok_or_else(|| {
-        ApiError::new(
-            409,
-            "state_conflict",
-            "SFTP is not available on this connection",
-        )
+    let (s, _) = find(state, headers, "ssh", id, write, scope)?;
+    let ftp = s.lock_live(s.protocol.sftp.lock()).await?.clone().ok_or_else(|| {
+        ApiError::state_conflict("SFTP is not available on this connection")
     })?;
-    if *s.cancel.borrow() {
-        return Err(session_closed());
-    }
     Ok((s, ftp))
-}
-fn session_closed() -> ApiError {
-    ApiError::new(409, "state_conflict", "SSH session closed")
 }
 
 // 按名称读取业务标识，兼容原固定 SSH 前缀及拆仓后额外的 capability 参数。
@@ -147,14 +128,14 @@ pub async fn entries(
 ) -> Response {
     let result = async {
         let write = method != Method::GET;
-        let (s, ftp) = context(&state, &headers, &id, write).await?;
-        if method == Method::GET {
+        let (s, ftp) = session_context(&state, &headers, &id, write, Some(file_scope(write))).await?;
+        if !write {
             let cursor = query
                 .cursor
                 .as_deref()
                 .unwrap_or("0")
                 .parse::<usize>()
-                .map_err(|_| ApiError::new(400, "invalid_request", "invalid cursor"))?;
+                .map_err(|_| ApiError::invalid_request("invalid cursor"))?;
             return sftp::list(&s, &ftp, &s.target.root, &query.path, cursor).await;
         }
         let v = crate::json::parse_json_strict(&body)?;
@@ -165,23 +146,13 @@ pub async fn entries(
                 let from = v["from"].as_str().unwrap_or("");
                 let to = v["to"].as_str().unwrap_or("");
                 if v.get("expected_version").is_some() {
-                    return Err(ApiError::new(
-                        400,
-                        "unsupported_feature",
-                        "conditional rename is not supported",
-                    ));
+                    return Err(sftp::unsupported("conditional rename is not supported"));
                 }
                 sftp::rename(&s, &ftp, &s.target.root, from, to).await?;
             }
             Method::DELETE => {
-                sftp::remove(
-                    &s,
-                    &ftp,
-                    &s.target.root,
-                    p,
-                    v["recursive"].as_bool().unwrap_or(false),
-                )
-                .await?
+                let recursive = v["recursive"].as_bool().unwrap_or(false);
+                sftp::remove(&s, &ftp, &s.target.root, p, recursive).await?;
             }
             _ => return Err(ApiError::new(405, "invalid_request", "method not allowed")),
         }
@@ -198,27 +169,18 @@ pub async fn create(
 ) -> Response {
     let result = async {
         let v = crate::json::parse_json_strict(&body)?;
-        let write = v["direction"] == "upload";
+        let scope = file_scope(v["direction"] == "upload");
         // 创建下载资源也是写操作，仍需精确 Origin/CSRF。
-        authorize(&state, &headers, true)?;
-        let (s, ftp) = context(&state, &headers, &id, write).await?;
-        let creation = tokio::select! {
-            biased;
-            _ = s.cancelled() => return Err(session_closed()),
-            guard = s.transfers.1.clone().lock_owned() => guard,
-        };
+        let (s, ftp) = session_context(&state, &headers, &id, true, Some(scope)).await?;
+        let creation = s.lock_live(s.protocol.transfers.1.clone().lock_owned()).await?;
         {
-            let mut transfers = s.lock_live_transfers().await.ok_or_else(session_closed)?;
+            let mut transfers = s.lock_live(s.protocol.transfers.0.lock()).await?;
             transfers.retain(|_, slot| {
                 slot.try_lock()
                     .map_or(true, |t| t.state == "active" || t.temporary.is_some())
             });
             if transfers.len() >= 8 {
-                return Err(ApiError::new(
-                    429,
-                    "capacity_exceeded",
-                    "at most eight active transfers",
-                ));
+                return Err(ApiError::capacity_exceeded("at most eight active transfers"));
             }
         }
 
@@ -231,32 +193,22 @@ pub async fn create(
                 return;
             }
             let mut uncertain = None;
-            let transfer =
-                match sftp::create_tracked(&ftp, &s.target.root, &v, &mut uncertain).await {
-                    Ok(transfer) => transfer,
-                    Err(err) => {
-                        if let Some(transfer) = uncertain {
-                            s.transfers.0.lock().await.insert(
-                                transfer.id.clone(),
-                                Arc::new(tokio::sync::Mutex::new(transfer)),
-                            );
-                        }
-                        let _ = reply_tx.send(Err(err));
-                        return;
+            match sftp::create_tracked(&ftp, &s.target.root, &v, &mut uncertain).await {
+                Ok(transfer) => register_created_transfer(&s, &ftp, transfer, reply_tx).await,
+                Err(err) => {
+                    if let Some(transfer) = uncertain {
+                        s.protocol.transfers.register(transfer).await;
                     }
-                };
-            register_created_transfer(&s, &ftp, transfer, reply_tx).await;
+                    let _ = reply_tx.send(Err(err));
+                }
+            }
         });
         reply_rx
             .await
             .map_err(|err| ApiError::internal("SFTP transfer creation task", err))?
     }
     .await;
-    let mut response = reply(result, &headers);
-    if response.status() == StatusCode::OK {
-        *response.status_mut() = StatusCode::CREATED;
-    }
-    response
+    created(result, &headers)
 }
 async fn register_created_transfer(
     session: &RemoteSession,
@@ -264,15 +216,8 @@ async fn register_created_transfer(
     transfer: sftp::Transfer,
     reply: tokio::sync::oneshot::Sender<Result<serde_json::Value, ApiError>>,
 ) {
-    let id = transfer.id.clone();
     let info = transfer.info();
-    let slot = Arc::new(tokio::sync::Mutex::new(transfer));
-    session
-        .transfers
-        .0
-        .lock()
-        .await
-        .insert(id.clone(), slot.clone());
+    let slot = session.protocol.transfers.register(transfer).await;
     if *session.cancel.borrow() {
         // Session cleanup waits for the creation gate, then drains this registry.
         let _ = reply.send(Err(session_closed()));
@@ -280,7 +225,7 @@ async fn register_created_transfer(
         let mut transfer = slot.lock().await;
         match sftp::cancel(ftp, &mut transfer).await {
             Ok(()) => {
-                session.transfers.0.lock().await.remove(&id);
+                session.protocol.transfers.0.lock().await.remove(&transfer.id);
             }
             Err(err) => tracing::warn!(code = %err.code, "abandoned SFTP transfer cleanup failed"),
         }
@@ -295,9 +240,9 @@ pub async fn transfer(
 ) -> Response {
     let result = async {
         let write = method == Method::DELETE;
-        let (s, ftp) = session_context(&state, &headers, &id, write).await?;
+        let (s, ftp) = session_context(&state, &headers, &id, write, None).await?;
         let mut t = s.lock_live_transfer(&tid).await?;
-        authorize(&state, &headers, write)?.require_scope(transfer_scope(&t.direction))?;
+        authorize(&state, &headers, write)?.require_scope(file_scope(t.direction == "upload"))?;
         if write {
             sftp::cancel(&ftp, &mut t).await?;
         }
@@ -308,54 +253,39 @@ pub async fn transfer(
 }
 pub async fn content(
     State(state): State<Arc<AppState>>,
-    Path(TransferPath { id, tid }): Path<TransferPath>,
+    Path(path): Path<TransferPath>,
     method: Method,
     headers: HeaderMap,
     request: Request,
 ) -> Response {
     let result = async {
         let write = method == Method::PATCH;
-        let (s, ftp) = context(&state, &headers, &id, write).await?;
         if write && headers.get("upload-stream").is_some_and(|v| v == "1") {
-            return upload_stream(state.clone(), headers.clone(), id, tid, request.into_body())
-                .await;
+            return upload_stream(&state, &headers, &path, request.into_body()).await;
         }
         if !write && !headers.contains_key(header::RANGE) {
-            return download_stream(state.clone(), headers.clone(), id, tid).await;
+            return download_stream(state, headers.clone(), path).await;
         }
-        let body = axum::body::to_bytes(request.into_body(), 1 << 20)
+        let (s, ftp) = session_context(&state, &headers, &path.id, write, Some(file_scope(write))).await?;
+        let body = axum::body::to_bytes(request.into_body(), BLOCK_SIZE)
             .await
-            .map_err(|_| ApiError::new(400, "invalid_request", "content exceeds one MiB"))?;
-        let mut t = s.lock_live_transfer(&tid).await?;
+            .map_err(|_| ApiError::invalid_request("content exceeds one MiB"))?;
+        let mut t = s.lock_live_transfer(&path.tid).await?;
         if write {
-            let offset = headers
-                .get("upload-offset")
-                .and_then(|v| v.to_str().ok())
-                .and_then(|v| v.parse::<u64>().ok())
-                .ok_or_else(|| ApiError::new(400, "invalid_request", "Upload-Offset required"))?;
+            let offset = upload_offset(&headers)?;
             sftp::upload(&mut t, offset, &body).await?;
-            return Ok((
-                StatusCode::NO_CONTENT,
-                [("upload-offset", t.offset.to_string())],
-                Vec::new(),
-            )
-                .into_response());
+            return Ok(upload_reply(t.offset));
         }
         let range = headers
             .get(header::RANGE)
             .and_then(|v| v.to_str().ok())
             .and_then(|v| v.strip_prefix("bytes="))
             .and_then(|v| v.split_once('-'))
-            .ok_or_else(|| ApiError::new(400, "invalid_request", "bounded byte Range required"))?;
-        let start = range
-            .0
-            .parse::<u64>()
-            .map_err(|_| ApiError::new(416, "invalid_request", "invalid range"))?;
-        let end = range
-            .1
-            .parse::<u64>()
-            .map_err(|_| ApiError::new(416, "invalid_request", "invalid range"))?;
-        if end < start || end - start >= 1 << 20 || end >= t.total {
+            .ok_or_else(|| ApiError::invalid_request("bounded byte Range required"))?;
+        let parse = |value: &str| value.parse::<u64>()
+            .map_err(|_| ApiError::new(416, "invalid_request", "invalid range"));
+        let (start, end) = (parse(range.0)?, parse(range.1)?);
+        if end < start || end - start >= BLOCK_SIZE as u64 || end >= t.total {
             return Err(ApiError::new(
                 416,
                 "invalid_request",
@@ -375,126 +305,102 @@ pub async fn content(
             .into_response())
     }
     .await;
-    match result {
-        Ok(response) => response,
-        Err(e) => reply(Err(e), &headers),
-    }
+    result.unwrap_or_else(|error| reply(Err(error), &headers))
 }
 
-async fn upload_stream(
-    state: Arc<AppState>,
-    headers: HeaderMap,
-    id: String,
-    tid: String,
-    body: Body,
-) -> Result<Response, ApiError> {
-    let (session, _) = context(&state, &headers, &id, true).await?;
-    let mut offset = headers
+fn upload_offset(headers: &HeaderMap) -> Result<u64, ApiError> {
+    headers
         .get("upload-offset")
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.parse::<u64>().ok())
-        .ok_or_else(|| ApiError::new(400, "invalid_request", "Upload-Offset required"))?;
+        .ok_or_else(|| ApiError::invalid_request("Upload-Offset required"))
+}
+
+async fn upload_stream(
+    state: &AppState,
+    headers: &HeaderMap,
+    path: &TransferPath,
+    body: Body,
+) -> Result<Response, ApiError> {
+    let (session, _) = session_context(state, headers, &path.id, true, Some("files.write")).await?;
+    let mut offset = upload_offset(headers)?;
+    let mut write_block = async |bytes: &[u8]| {
+        let (active, _) = session_context(state, headers, &path.id, true, Some("files.write")).await?;
+        let mut transfer = active.lock_live_transfer(&path.tid).await?;
+        active.while_open(sftp::upload(&mut transfer, offset, bytes)).await??;
+        offset += bytes.len() as u64;
+        Ok::<_, ApiError>(())
+    };
     let mut input = body.into_data_stream();
-    let mut pending = Vec::with_capacity(1 << 20);
+    let mut pending = Vec::with_capacity(BLOCK_SIZE);
     loop {
-        let next = tokio::select! {
-            biased;
-            _ = session.cancelled() => return Err(session_closed()),
-            value = tokio::time::timeout(std::time::Duration::from_secs(30), input.next()) =>
-                value.map_err(|_| ApiError::new(408, "upstream_error", "upload body stalled"))?,
-        };
+        let next = session
+            .while_open(tokio::time::timeout(std::time::Duration::from_secs(30), input.next()))
+            .await?
+            .map_err(|_| ApiError::new(408, "upstream_error", "upload body stalled"))?;
         let Some(bytes) = next else { break };
         let bytes =
-            bytes.map_err(|_| ApiError::new(400, "invalid_request", "upload body interrupted"))?;
+            bytes.map_err(|_| ApiError::invalid_request("upload body interrupted"))?;
         let mut rest = bytes.as_ref();
         while !rest.is_empty() {
-            let count = rest.len().min((1 << 20) - pending.len());
+            let count = rest.len().min(BLOCK_SIZE - pending.len());
             pending.extend_from_slice(&rest[..count]);
             rest = &rest[count..];
-            if pending.len() == 1 << 20 {
-                upload_stream_block(&state, &headers, &id, &tid, offset, &pending).await?;
-                offset += pending.len() as u64;
+            if pending.len() == BLOCK_SIZE {
+                write_block(&pending).await?;
                 pending.clear();
             }
         }
     }
     if !pending.is_empty() {
-        upload_stream_block(&state, &headers, &id, &tid, offset, &pending).await?;
-        offset += pending.len() as u64;
+        write_block(&pending).await?;
     }
-    let transfer = session.lock_live_transfer(&tid).await?;
+    let transfer = session.lock_live_transfer(&path.tid).await?;
     if transfer.direction != "upload" || offset != transfer.total || transfer.offset != offset {
-        return Err(ApiError::new(
-            409,
-            "state_conflict",
-            "incomplete streamed upload",
-        ));
+        return Err(ApiError::state_conflict("incomplete streamed upload"));
     }
-    Ok((
-        StatusCode::NO_CONTENT,
-        [("upload-offset", offset.to_string())],
-    )
-        .into_response())
+    Ok(upload_reply(offset))
 }
 
-async fn upload_stream_block(
-    state: &AppState,
-    headers: &HeaderMap,
-    id: &str,
-    tid: &str,
-    offset: u64,
-    bytes: &[u8],
-) -> Result<(), ApiError> {
-    let (session, _) = context(state, headers, id, true).await?;
-    let mut transfer = session.lock_live_transfer(tid).await?;
-    tokio::select! {
-        biased;
-        _ = session.cancelled() => Err(session_closed()),
-        result = sftp::upload(&mut transfer, offset, bytes) => result,
-    }
+fn upload_reply(offset: u64) -> Response {
+    (StatusCode::NO_CONTENT, [("upload-offset", offset.to_string())]).into_response()
 }
 
 async fn download_stream(
     state: Arc<AppState>,
     headers: HeaderMap,
-    id: String,
-    tid: String,
+    path: TransferPath,
 ) -> Result<Response, ApiError> {
-    let (session, _) = context(&state, &headers, &id, false).await?;
+    let (session, _) = session_context(&state, &headers, &path.id, false, Some("files.read")).await?;
     let total = {
-        let transfer = session.lock_live_transfer(&tid).await?;
+        let transfer = session.lock_live_transfer(&path.tid).await?;
         if transfer.direction != "download" || transfer.state != "active" {
-            return Err(ApiError::new(409, "state_conflict", "download unavailable"));
+            return Err(ApiError::state_conflict("download unavailable"));
         }
         transfer.total
     };
     // Fetch the first block before committing the response, preserving the initial
     // source-version/authentication error status. Subsequent blocks remain streaming.
-    let first = download_stream_block(&state, &headers, &id, &tid, 0, total).await?;
-    let initial = (state, headers, id, tid, first.len() as u64, Some(first));
+    let read_block = async move |offset: u64| {
+        let (active, ftp) = session_context(&state, &headers, &path.id, false, Some("files.read")).await?;
+        let mut transfer = active.lock_live_transfer(&path.tid).await?;
+        let length = (total - offset).min(BLOCK_SIZE as u64) as usize;
+        active.while_open(sftp::download(&ftp, &mut transfer, offset, length)).await?
+    };
+    let first = read_block(0).await?;
     let chunks = stream::try_unfold(
-        initial,
-        move |(state, headers, id, tid, offset, pending)| async move {
-            if let Some(bytes) = pending {
-                if bytes.is_empty() {
-                    return Ok(None);
-                }
-                return Ok(Some((
-                    Bytes::from(bytes),
-                    (state, headers, id, tid, offset, None),
-                )));
-            }
+        (read_block, 0, Some(first)),
+        move |(read, offset, pending)| async move {
             if offset == total {
                 return Ok(None);
             }
-            let bytes = download_stream_block(&state, &headers, &id, &tid, offset, total)
-                .await
-                .map_err(|_| std::io::Error::other("SFTP streamed download failed"))?;
+            let bytes = match pending {
+                Some(first) => first,
+                None => read(offset).await
+                    .map_err(|_| std::io::Error::other("SFTP streamed download failed"))?,
+            };
             let next = offset + bytes.len() as u64;
-            Ok::<_, std::io::Error>(Some((
-                Bytes::from(bytes),
-                (state, headers, id, tid, next, None),
-            )))
+            Ok::<_, std::io::Error>(Some((Bytes::from(bytes), (read, next, None))))
         },
     );
     Ok((
@@ -508,23 +414,6 @@ async fn download_stream(
         .into_response())
 }
 
-async fn download_stream_block(
-    state: &AppState,
-    headers: &HeaderMap,
-    id: &str,
-    tid: &str,
-    offset: u64,
-    total: u64,
-) -> Result<Vec<u8>, ApiError> {
-    let (session, ftp) = context(state, headers, id, false).await?;
-    let mut transfer = session.lock_live_transfer(tid).await?;
-    tokio::select! {
-        biased;
-        _ = session.cancelled() => Err(session_closed()),
-        result = sftp::download(&ftp, &mut transfer, offset, ((total-offset).min(1 << 20)) as usize) => result,
-    }
-}
-
 pub async fn complete(
     State(state): State<Arc<AppState>>,
     Path(TransferPath { id, tid }): Path<TransferPath>,
@@ -532,28 +421,15 @@ pub async fn complete(
     body: Bytes,
 ) -> Response {
     let result = async {
-        let owner = authorize(&state, &headers, true)?;
-        let (s, ftp) = session_context(&state, &headers, &id, true).await?;
+        let (s, ftp) = session_context(&state, &headers, &id, true, None).await?;
         let mut t = s.lock_live_transfer(&tid).await?;
-        owner.require_scope(transfer_scope(&t.direction))?;
+        authorize(&state, &headers, true)?.require_scope(file_scope(t.direction == "upload"))?;
         let value = crate::json::parse_json_strict(&body)?;
-        tokio::select! {
-            biased;
-            _ = s.cancelled() => return Err(session_closed()),
-            result = sftp::complete(&ftp, &mut t, &value) => result?,
-        }
+        s.while_open(sftp::complete(&ftp, &mut t, &value)).await??;
         Ok(t.info())
     }
     .await;
     reply(result, &headers)
-}
-
-fn transfer_scope(direction: &str) -> &'static str {
-    if direction == "upload" {
-        "files.write"
-    } else {
-        "files.read"
-    }
 }
 
 #[cfg(all(test, target_os = "linux"))]
@@ -656,7 +532,7 @@ mod tests {
                     1,
                 )
                 .unwrap();
-            *session.sftp.lock().await = Some(ftp.clone());
+            *session.protocol.sftp.lock().await = Some(ftp.clone());
             let id = session.id.to_string();
             let direction = if scope == "files.write" {
                 "upload"
@@ -757,6 +633,7 @@ mod tests {
             .unwrap();
             let tid = pending.id.clone();
             session
+                .protocol
                 .transfers
                 .0
                 .lock()
@@ -785,6 +662,7 @@ mod tests {
             let pending = sftp::create(&ftp, root.to_str().unwrap(), &json!({"direction":opposite,"path":if opposite == "upload" {"forbidden"} else {"source"},"size":"3","conflict":"fail"})).await.unwrap();
             let tid = pending.id.clone();
             session
+                .protocol
                 .transfers
                 .0
                 .lock()
@@ -817,7 +695,7 @@ mod tests {
                 .status(),
                 StatusCode::FORBIDDEN
             );
-            for slot in session.transfers.0.lock().await.values() {
+            for slot in session.protocol.transfers.0.lock().await.values() {
                 let mut pending = slot.lock().await;
                 sftp::cancel(&ftp, &mut pending).await.unwrap();
             }
@@ -839,7 +717,6 @@ async fn abandoned_creation_cleans_registered_remote_temporary() {
         protocol::{File, Name, Status, StatusCode},
         server::Handler,
     };
-    use sha2::Digest as _;
     use std::sync::atomic::{AtomicBool, Ordering};
 
     struct Server(Arc<AtomicBool>);
@@ -888,25 +765,16 @@ async fn abandoned_creation_cleans_registered_remote_temporary() {
     let session = crate::business::remote::RemoteHub::default()
         .create(owner, target, vec![], "request".into(), "body".into(), 1)
         .unwrap();
-    let transfer = || sftp::Transfer {
-        id: "id".into(),
-        direction: "upload".into(),
-        path: "/destination".into(),
-        temporary: Some("/.remote-upload-test".into()),
-        file: None,
-        offset: 0,
-        total: 0,
-        state: "active".into(),
-        version: String::new(),
-        hash: sha2::Sha256::new(),
-        last: None,
-        read_position_valid: false,
+    let transfer = || {
+        let mut upload = sftp::Transfer::new("id".into(), "upload", "/destination".into(), 0);
+        upload.temporary = Some("/.remote-upload-test".into());
+        upload
     };
     let (reply, receiver) = tokio::sync::oneshot::channel();
     drop(receiver);
     register_created_transfer(&session, &ftp, transfer(), reply).await;
     assert!(removed.load(Ordering::SeqCst));
-    assert!(session.transfers.0.lock().await.is_empty());
+    assert!(session.protocol.transfers.0.lock().await.is_empty());
     removed.store(false, Ordering::SeqCst);
     let busy = Arc::new(tokio::sync::Mutex::new(transfer()));
     let mut held = busy.lock().await;

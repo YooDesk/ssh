@@ -1,10 +1,9 @@
 use super::*;
 use crate::access::{AccessAuthority, AccessMode, AccessPolicy, LocalPrincipal, SystemClock};
 use russh_sftp::{
-    protocol::{Attrs, Data, FileAttributes, Handle, OpenFlags, Status, StatusCode as SftpStatus},
+    protocol::{Attrs, Data, File, FileAttributes, Handle, Name, OpenFlags, Status, StatusCode as SftpStatus},
     server::Handler,
 };
-use sha2::Digest;
 use std::sync::{
     atomic::{AtomicU32, AtomicUsize, Ordering},
     Mutex,
@@ -32,6 +31,9 @@ impl Handler for Server {
             id,
             handle: "file".into(),
         })
+    }
+    async fn realpath(&mut self, id: u32, path: String) -> Result<Name, SftpStatus> {
+        Ok(Name { id, files: vec![File::dummy(path)] })
     }
     async fn stat(&mut self, id: u32, _: String) -> Result<Attrs, SftpStatus> {
         Ok(Attrs {
@@ -165,7 +167,7 @@ impl Fixture {
                 1,
             )
             .unwrap();
-        *session.sftp.lock().await = Some(ftp);
+        *session.protocol.sftp.lock().await = Some(ftp);
         Self {
             state,
             headers,
@@ -175,32 +177,20 @@ impl Fixture {
         }
     }
     async fn transfer(&self, direction: &str, total: usize) {
-        let ftp = self.session.sftp.lock().await.clone().unwrap();
+        let ftp = self.session.protocol.sftp.lock().await.clone().unwrap();
         let file = ftp
             .open_with_flags("/file", OpenFlags::READ | OpenFlags::WRITE)
             .await
             .unwrap();
-        let t = sftp::Transfer {
-            id: "transfer".into(),
-            direction: direction.into(),
-            path: "/file".into(),
-            temporary: None,
-            file: Some(file),
-            offset: 0,
-            total: total as u64,
-            state: "active".into(),
-            version: format!("{}:7", total),
-            hash: sha2::Sha256::new(),
-            last: None,
-            read_position_valid: false,
-        };
-        self.session
-            .transfers
-            .0
-            .lock()
-            .await
-            .insert("transfer".into(), Arc::new(tokio::sync::Mutex::new(t)));
+        let mut transfer = sftp::Transfer::new("transfer".into(), direction, "/file".into(), total as u64);
+        transfer.file = Some(file);
+        transfer.version = format!("{total}:7");
+        self.session.protocol.transfers.register(transfer).await;
     }
+    fn path(&self) -> Path<TransferPath> {
+        Path(TransferPath { id: self.session.id.to_string(), tid: "transfer".into() })
+    }
+
     async fn content(&self, method: Method, body: Body) -> Response {
         let mut headers = self.headers.clone();
         if method == Method::PATCH {
@@ -209,15 +199,41 @@ impl Fixture {
         }
         content(
             State(self.state.clone()),
-            Path(TransferPath {
-                id: self.session.id.to_string(),
-                tid: "transfer".into(),
-            }),
+            self.path(),
             method,
             headers,
             Request::new(body),
         )
         .await
+    }
+}
+
+#[tokio::test]
+async fn closing_session_interrupts_wait_for_sftp_client() {
+    let fixture = Fixture::new(vec![], &["session.connect", "files.read"]).await;
+    let _held = fixture.session.protocol.sftp.lock().await;
+    let request = fixture.content(Method::GET, Body::empty());
+    tokio::pin!(request);
+    assert!(futures_util::poll!(&mut request).is_pending());
+    fixture.session.close();
+    let response = tokio::time::timeout(std::time::Duration::from_secs(1), request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+}
+
+#[tokio::test]
+async fn transfer_operations_require_the_registered_direction() {
+    for (direction, scope) in [("upload", "files.read"), ("download", "files.write")] {
+        let fixture = Fixture::new(vec![], &["session.connect", scope]).await;
+        fixture.transfer(direction, 0).await;
+        let state = || State(fixture.state.clone());
+        for method in [Method::GET, Method::DELETE] {
+            let response = transfer(state(), fixture.path(), method, fixture.headers.clone()).await;
+            assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        }
+        let body = Bytes::from_static(br#"{"size":"0"}"#);
+        let response = complete(state(), fixture.path(), fixture.headers.clone(), body).await;
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        assert_eq!(fixture.session.lock_live_transfer("transfer").await.unwrap().state, "active");
     }
 }
 
@@ -249,6 +265,23 @@ async fn multi_block_upload_and_download_preserve_bytes() {
         .await
         .unwrap();
     assert_eq!(actual.as_ref(), expected);
+}
+
+#[tokio::test]
+async fn download_range_enforces_block_and_file_boundaries() {
+    let mut fixture = Fixture::new(vec![7; 1_048_577], &["session.connect", "files.read"]).await;
+    fixture.transfer("download", 1_048_577).await;
+    for range in ["bytes=0-1048576", "bytes=1-0", "bytes=1048577-1048577", "bytes=1-"] {
+        fixture.headers.insert(header::RANGE, range.parse().unwrap());
+        let response = fixture.content(Method::GET, Body::empty()).await;
+        assert_eq!(response.status(), StatusCode::RANGE_NOT_SATISFIABLE, "{range}");
+    }
+    fixture.headers.insert(header::RANGE, "bytes=1-1048576".parse().unwrap());
+    let response = fixture.content(Method::GET, Body::empty()).await;
+    assert_eq!(response.status(), StatusCode::PARTIAL_CONTENT);
+    assert_eq!(response.headers()["content-range"], "bytes 1-1048576/1048577");
+    let bytes = axum::body::to_bytes(response.into_body(), 1_048_576).await.unwrap();
+    assert_eq!(bytes.len(), 1_048_576);
 }
 
 #[tokio::test]
@@ -296,4 +329,22 @@ async fn stalled_streamed_upload_stops_when_session_closes() {
         .unwrap();
     assert_eq!(response.status(), StatusCode::CONFLICT);
     assert_eq!(f.storage.writes.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn creating_a_download_requires_write_guards_but_not_upload_scope() {
+    let fixture = Fixture::new(vec![1], &["session.connect", "files.read"]).await;
+    let request = |headers, direction: &str| create(
+        State(fixture.state.clone()),
+        Path(SessionPath { id: fixture.session.id.to_string() }),
+        headers,
+        Bytes::from(json!({"direction":direction,"path":"file"}).to_string()),
+    );
+    for (name, status) in [("origin", StatusCode::FORBIDDEN), ("x-csrf-token", StatusCode::BAD_REQUEST)] {
+        let mut headers = fixture.headers.clone();
+        headers.remove(name);
+        assert_eq!(request(headers, "download").await.status(), status);
+    }
+    assert_eq!(request(fixture.headers.clone(), "upload").await.status(), StatusCode::FORBIDDEN);
+    assert_eq!(request(fixture.headers.clone(), "download").await.status(), StatusCode::CREATED);
 }

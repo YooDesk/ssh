@@ -1,5 +1,6 @@
 //! 原生 SSH：逐跳核对主机密钥、加密私钥与多轮交互认证；不启动外部 ssh 程序。
 use crate::{business::remote::RemoteSession, connections::ConnectionTarget, http::AppState};
+use axum::extract::ws::{Message, WebSocket};
 use serde_json::{json, Value};
 use std::sync::Arc;
 use std::time::Duration;
@@ -52,44 +53,29 @@ async fn authenticate(
     state: &Arc<AppState>,
     initial: Option<&str>,
 ) -> Result<(), String> {
-    let credential = if let Some(id) = initial {
-        Some(
-            state
-                .business
-                .remote
-                .resolve_credential(session.owner.session_id, id)
-                .map_err(|e| e.message)?,
-        )
+    let answer;
+    let reference = if let Some(id) = initial {
+        id
     } else {
-        None
-    };
-    let credential = match credential {
-        Some(c) => c,
-        None => {
-            let answer=session.ask("credentials",json!({"host":target.host,"port":target.port,"hop_index":hop,"username":target.username,"methods":["password","private_key","keyboard_interactive"]})).await?;
-            if answer["credential_ref"] == "keyboard_interactive" {
-                return interactive(handle, target, hop, session).await;
-            }
-            let id = answer["credential_ref"]
-                .as_str()
-                .ok_or("credential reference required")?;
-            state
-                .business
-                .remote
-                .resolve_credential(session.owner.session_id, id)
-                .map_err(|e| e.message)?
+        answer = session.ask("credentials", json!({
+            "host": target.host, "port": target.port, "hop_index": hop,
+            "username": target.username, "methods": ["password", "private_key", "keyboard_interactive"]
+        })).await?;
+        if answer["credential_ref"] == "keyboard_interactive" {
+            return interactive(handle, target, hop, session).await;
         }
+        answer["credential_ref"].as_str().ok_or("credential reference required")?
     };
+    let credential = state.business.remote.resolve_credential(session.owner.session_id, reference)
+        .map_err(|error| error.message)?;
     let auth = if credential.kind == "password" {
         handle
             .authenticate_password(&target.username, &credential.secret)
             .await
             .map_err(|_| "SSH password authentication failed".to_string())?
     } else {
-        let secret = credential.secret.clone();
-        let passphrase = credential.passphrase.clone();
         let key = tokio::task::spawn_blocking(move || {
-            russh::keys::decode_secret_key(&secret, passphrase.as_deref())
+            russh::keys::decode_secret_key(&credential.secret, credential.passphrase.as_deref())
         })
         .await
         .map_err(|_| "key decoding task failed")?
@@ -172,6 +158,14 @@ async fn interactive(
     Err("authentication round limit reached".into())
 }
 
+async fn ssh_deadline<Output>(
+    seconds: u64,
+    message: &'static str,
+    work: impl std::future::Future<Output = Result<Output, &'static str>>,
+) -> Result<Output, &'static str> {
+    tokio::time::timeout(Duration::from_secs(seconds), work).await.map_err(|_| message)?
+}
+
 /// 建立跳板链并复用最后一条连接的终端和 SFTP 通道。
 pub async fn prepare(
     session: Arc<RemoteSession>,
@@ -179,8 +173,7 @@ pub async fn prepare(
     credential: Option<String>,
 ) {
     let work = async {
-        let mut chain: Vec<ConnectionTarget> = session.jumps.clone();
-        chain.push(session.target.clone());
+        let chain = session.jumps.iter().chain(std::iter::once(&session.target));
         let config = Arc::new(russh::client::Config {
             inactivity_timeout: Some(Duration::from_secs(180)),
             keepalive_interval: Some(Duration::from_secs(30)),
@@ -188,7 +181,7 @@ pub async fn prepare(
             ..Default::default()
         });
         let mut handles: Vec<russh::client::Handle<HostHandler>> = vec![];
-        for (hop, target) in chain.iter().enumerate() {
+        for (hop, target) in chain.enumerate() {
             let handler = HostHandler {
                 session: session.clone(),
                 target: target.clone(),
@@ -215,49 +208,29 @@ pub async fn prepare(
                 }
             };
             // 主机密钥挑战可能需要用户核对；有独立120秒期限。
-            let mut handle = tokio::time::timeout(Duration::from_secs(150), connected)
-                .await
-                .map_err(|_| "SSH handshake timed out")??;
+            let mut handle = ssh_deadline(150, "SSH handshake timed out", connected).await?;
             session.transition("authenticating");
-            authenticate(
-                &mut handle,
-                target,
-                hop,
-                &session,
-                &state,
-                if hop + 1 == chain.len() {
-                    credential.as_deref()
-                } else {
-                    None
-                },
-            )
-            .await?;
+            let initial = if hop == session.jumps.len() { credential.as_deref() } else { None };
+            authenticate(&mut handle, target, hop, &session, &state, initial).await?;
             handles.push(handle);
         }
         let handle = handles.last().ok_or("SSH chain is empty")?;
         let sftp = async {
-            let mut channel = handle
-                .channel_open_session()
-                .await
-                .map_err(|_| "SFTP channel rejected")?;
-            channel
-                .request_subsystem(true, "sftp")
-                .await
-                .map_err(|_| "SFTP subsystem rejected")?;
-            wait_channel_request(&mut channel).await?;
+            let channel = handle.channel_open_session().await.map_err(|_| "SFTP channel rejected")?;
+            let channel = request_sftp(channel).await?;
             russh_sftp::client::SftpSession::new(channel.into_stream())
                 .await
                 .map_err(|_| "SFTP initialization failed")
         };
         match tokio::time::timeout(Duration::from_secs(15), sftp).await {
             Ok(Ok(s)) => {
-                *session.sftp.lock().await = Some(Arc::new(s));
+                *session.protocol.sftp.lock().await = Some(Arc::new(s));
             }
             _ => {
                 *session.error.lock().unwrap() = Some("该服务器没有可用的 SFTP 子系统".into());
             }
         }
-        *session.ssh.lock().await = handles;
+        *session.protocol.ssh.lock().await = handles;
         session.transition("transport_ready");
         Ok::<(), String>(())
     };
@@ -273,12 +246,12 @@ pub async fn prepare(
             tokio::select! {biased; _=session.cancelled()=>break,_=lease.tick()=>{if state.access.resolve(session.owner.session_id,session.owner.mode).is_err(){session.close();break;}}}
         }
     }
-    let sftp = session.sftp.lock().await.take();
+    let sftp = session.protocol.sftp.lock().await.take();
     if let Some(sftp) = sftp {
         let cleanup = async {
             let slots = {
-                let _creation = session.transfers.1.lock().await;
-                std::mem::take(&mut *session.transfers.0.lock().await)
+                let _creation = session.protocol.transfers.1.lock().await;
+                std::mem::take(&mut *session.protocol.transfers.0.lock().await)
             };
             crate::sftp::cleanup_transfers(&sftp, slots.into_values()).await;
             let _ = sftp.close().await;
@@ -290,7 +263,7 @@ pub async fn prepare(
             tracing::warn!("SFTP shutdown cleanup timed out");
         }
     }
-    let handles = std::mem::take(&mut *session.ssh.lock().await);
+    let handles = std::mem::take(&mut *session.protocol.ssh.lock().await);
     let disconnect = async {
         for handle in handles.into_iter().rev() {
             let _ = handle
@@ -306,8 +279,22 @@ pub async fn prepare(
     }
 }
 
+type SessionChannel = russh::Channel<russh::client::Msg>;
+
+pub(crate) async fn open_channel(session: &RemoteSession) -> Result<SessionChannel, &'static str> {
+    let handles = session.protocol.ssh.lock().await;
+    let handle = handles.last().ok_or("SSH connection closed")?;
+    handle.channel_open_session().await.map_err(|_| "terminal channel rejected")
+}
+
+pub(crate) async fn request_sftp(mut channel: SessionChannel) -> Result<SessionChannel, &'static str> {
+    channel.request_subsystem(true, "sftp").await.map_err(|_| "SFTP subsystem rejected")?;
+    wait_channel_request(&mut channel).await?;
+    Ok(channel)
+}
+
 pub(crate) async fn wait_channel_request(
-    channel: &mut russh::Channel<russh::client::Msg>,
+    channel: &mut SessionChannel,
 ) -> Result<(), &'static str> {
     loop {
         match channel.wait().await {
@@ -319,40 +306,23 @@ pub(crate) async fn wait_channel_request(
 }
 
 /// terminal.v1：输入只收二进制，控制帧严格限定 resize/close。
-pub async fn stream(mut socket: axum::extract::ws::WebSocket, session: Arc<RemoteSession>) {
-    use axum::extract::ws::Message;
+pub async fn stream(mut socket: WebSocket, session: Arc<RemoteSession>) {
     use russh::ChannelMsg;
+    async fn send_control(socket: &mut WebSocket, message: Value) -> bool {
+        crate::http::send_ws_message(socket, Message::Text(message.to_string().into())).await.is_ok()
+    }
     let setup = async {
-        let mut channel = {
-            let handles = session.ssh.lock().await;
-            let handle = handles.last().ok_or("SSH connection closed")?;
-            handle
-                .channel_open_session()
-                .await
-                .map_err(|_| "terminal channel rejected")?
-        };
+        let mut channel = open_channel(&session).await?;
         let requests = async {
             channel
                 .request_pty(true, "xterm-256color", 100, 30, 0, 0, &[])
                 .await
                 .map_err(|_| "PTY request failed")?;
-            wait_channel_request(&mut channel)
-                .await
-                .map_err(|_| "PTY rejected")?;
-            channel
-                .request_shell(true)
-                .await
-                .map_err(|_| "shell request failed")?;
-            wait_channel_request(&mut channel)
-                .await
-                .map_err(|_| "shell rejected")?;
-            Ok::<_, &str>(())
+            wait_channel_request(&mut channel).await.map_err(|_| "PTY rejected")?;
+            channel.request_shell(true).await.map_err(|_| "shell request failed")?;
+            wait_channel_request(&mut channel).await.map_err(|_| "shell rejected")
         };
-        let result = tokio::time::timeout(Duration::from_secs(10), requests)
-            .await
-            .map_err(|_| "terminal request timed out")
-            .and_then(|result| result);
-        if let Err(error) = result {
+        if let Err(error) = ssh_deadline(10, "terminal request timed out", requests).await {
             let _ = tokio::time::timeout(Duration::from_secs(2), channel.close()).await;
             return Err(error);
         }
@@ -361,32 +331,17 @@ pub async fn stream(mut socket: axum::extract::ws::WebSocket, session: Arc<Remot
     let setup = tokio::select! {
         biased;
         _ = session.cancelled() => return,
-        result = tokio::time::timeout(Duration::from_secs(15), setup) =>
-            result.map_err(|_| "terminal setup timed out").and_then(|result| result),
+        result = ssh_deadline(15, "terminal setup timed out", setup) => result,
     };
     let mut channel = match setup {
-        Ok(c) => c,
+        Ok(channel) => channel,
         Err(error) => {
-            let _ = crate::http::send_ws_message(
-                &mut socket,
-                Message::Text(
-                    json!({"v":1,"type":"terminal.error","message":error})
-                        .to_string()
-                        .into(),
-                ),
-            )
-            .await;
+            send_control(&mut socket, json!({"v":1,"type":"terminal.error","message":error})).await;
             return;
         }
     };
     session.transition("active");
-    if crate::http::send_ws_message(
-        &mut socket,
-        Message::Text(json!({"v":1,"type":"terminal.ready"}).to_string().into()),
-    )
-    .await
-    .is_err()
-    {
+    if !send_control(&mut socket, json!({"v":1,"type":"terminal.ready"})).await {
         let _ = tokio::time::timeout(Duration::from_secs(2), channel.close()).await;
         return;
     }
@@ -398,7 +353,12 @@ pub async fn stream(mut socket: axum::extract::ws::WebSocket, session: Arc<Remot
             _=session.cancelled()=>break,
             result=channel.wait()=>match result{
                 Some(ChannelMsg::Data{data})|Some(ChannelMsg::ExtendedData{data,..})=>{if tokio::time::timeout(Duration::from_secs(15),socket.send(Message::Binary(data.to_vec().into()))).await.map_or(true,|r|r.is_err()){break;}},
-                Some(ChannelMsg::ExitStatus{exit_status})=>{let _=crate::http::send_ws_message(&mut socket, Message::Text(json!({"v":1,"type":"terminal.exit","exit_code":exit_status,"signal":null}).to_string().into())).await;break;},Some(ChannelMsg::Eof|ChannelMsg::Close)|None=>break,_=>{}
+                Some(ChannelMsg::ExitStatus { exit_status }) => {
+                    send_control(&mut socket, json!({"v":1,"type":"terminal.exit","exit_code":exit_status,"signal":null})).await;
+                    break;
+                }
+                Some(ChannelMsg::Eof | ChannelMsg::Close) | None => break,
+                _ => {}
             },
             message=socket.recv()=>match message{
                 Some(Ok(Message::Binary(data)))=>{if tokio::time::timeout(Duration::from_secs(15),channel.data(&data[..])).await.map_or(true,|r|r.is_err()){break;}},
